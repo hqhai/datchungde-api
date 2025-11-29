@@ -1,0 +1,498 @@
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
+using System.Text;
+using MuaChungKhum.Core.Entities;
+using MuaChungKhum.Data;
+using MongoDB.Driver;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// Add services to the container
+builder.Services.AddDbContext<AppDbContext>(options =>
+    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
+
+// Configure MongoDB
+builder.Services.Configure<MongoDbSettings>(builder.Configuration.GetSection("MongoDbSettings"));
+builder.Services.AddSingleton<IMongoClient>(serviceProvider =>
+{
+    var settings = serviceProvider.GetRequiredService<MongoDbSettings>();
+    return new MongoClient(settings.ConnectionString);
+});
+builder.Services.AddSingleton<MongoDbContext>(serviceProvider =>
+{
+    var mongoClient = serviceProvider.GetRequiredService<IMongoClient>();
+    var settings = serviceProvider.GetRequiredService<MongoDbSettings>();
+    return new MongoDbContext(mongoClient, settings.DatabaseName);
+});
+
+builder.Services.AddIdentity<User, IdentityRole<Guid>>(options =>
+{
+    options.Password.RequireDigit = true;
+    options.Password.RequiredLength = 6;
+    options.Password.RequireNonAlphanumeric = false;
+    options.Password.RequireUppercase = false;
+    options.Password.RequireLowercase = false;
+    options.User.RequireUniqueEmail = true;
+})
+.AddEntityFrameworkStores<AppDbContext>()
+.AddDefaultTokenProviders();
+
+// Configure JWT
+var jwtSettings = builder.Configuration.GetSection("Jwt");
+var secretKey = jwtSettings["Key"];
+if (string.IsNullOrEmpty(secretKey))
+{
+    throw new InvalidOperationException("JWT Key is not configured in appsettings.json");
+}
+
+builder.Services.AddAuthentication(options =>
+{
+    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
+    options.DefaultChallengeScheme = JwtBearerDefaults.AuthenticationScheme;
+})
+.AddJwtBearer(options =>
+{
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidateIssuer = true,
+        ValidateAudience = true,
+        ValidateLifetime = true,
+        ValidateIssuerSigningKey = true,
+        ValidIssuer = jwtSettings["Issuer"],
+        ValidAudience = jwtSettings["Audience"],
+        IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secretKey)),
+        ClockSkew = TimeSpan.Zero
+    };
+});
+
+builder.Services.AddAuthorization();
+
+// Add Google OAuth
+builder.Services.AddAuthentication().AddGoogle(googleOptions =>
+{
+    googleOptions.ClientId = builder.Configuration["Google:ClientId"] ?? "";
+    googleOptions.ClientSecret = builder.Configuration["Google:ClientSecret"] ?? "";
+});
+
+// Add CORS
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("AllowAll", policy =>
+    {
+        policy.AllowAnyOrigin()
+              .AllowAnyMethod()
+              .AllowAnyHeader();
+    });
+});
+
+// Add Swagger
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen();
+
+var app = builder.Build();
+
+// Configure the HTTP request pipeline
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI();
+}
+
+app.UseHttpsRedirection();
+app.UseCors("AllowAll");
+app.UseAuthentication();
+app.UseAuthorization();
+
+// API Endpoints
+
+// Health check
+app.MapGet("/", () => new { message = "Mua Chung Khum API is running!" });
+
+// MongoDB health check
+app.MapGet("/api/health/mongodb", async (MongoDbContext mongoDbContext) =>
+{
+    try
+    {
+        // Test basic connection
+        await mongoDbContext.Users.Database.RunCommandAsync("{ ping: 1 }");
+
+        // Test database access
+        var userCount = await mongoDbContext.Users.CountDocumentsAsync(_ => true);
+        var groupCount = await mongoDbContext.Groups.CountDocumentsAsync(_ => true);
+
+        return Results.Ok(new {
+            status = "Connected",
+            message = "MongoDB connection successful",
+            database = mongoDbContext.Users.Database.DatabaseNamespace.DatabaseName,
+            collections = new {
+                Users = userCount,
+                Groups = groupCount,
+                GroupMembers = await mongoDbContext.GroupMembers.CountDocumentsAsync(_ => true),
+                Sessions = await mongoDbContext.Sessions.CountDocumentsAsync(_ => true),
+                Products = await mongoDbContext.Products.CountDocumentsAsync(_ => true),
+                ProductShares = await mongoDbContext.ProductShares.CountDocumentsAsync(_ => true),
+                Debts = await mongoDbContext.Debts.CountDocumentsAsync(_ => true)
+            }
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: $"MongoDB connection failed: {ex.Message}", statusCode: 500);
+    }
+});
+
+// Auth endpoints
+app.MapPost("/api/auth/register", async (RegisterRequest request, UserManager<User> userManager) =>
+{
+    var user = new User
+    {
+        UserName = request.Email,
+        Email = request.Email,
+        DisplayName = request.DisplayName,
+        CreatedAt = DateTime.UtcNow
+    };
+
+    var result = await userManager.CreateAsync(user, request.Password);
+
+    if (!result.Succeeded)
+    {
+        return Results.BadRequest(result.Errors);
+    }
+
+    // Auto-confirm email for development
+    var token = await userManager.GenerateEmailConfirmationTokenAsync(user);
+    await userManager.ConfirmEmailAsync(user, token);
+
+    return Results.Created();
+});
+
+app.MapPost("/api/auth/login", async (LoginRequest request, UserManager<User> userManager, IConfiguration configuration) =>
+{
+    var user = await userManager.FindByEmailAsync(request.Email);
+    if (user == null || !await userManager.CheckPasswordAsync(user, request.Password))
+    {
+        return Results.Unauthorized();
+    }
+
+    var token = GenerateJwtToken(user, configuration);
+    return Results.Ok(new { token, user = new { user.Id, user.Email, user.DisplayName } });
+});
+
+// Group endpoints
+app.MapGet("/api/groups", async (UserManager<User> userManager, HttpContext context, AppDbContext db) =>
+{
+    var userId = Guid.Parse(context.User.FindFirst("sub")?.Value ?? "");
+    var user = await userManager.FindByIdAsync(userId.ToString());
+
+    if (user == null) return Results.Unauthorized();
+
+    var groups = await db.Groups
+        .Where(g => g.Members.Any(m => m.UserId == userId) || g.CreatorId == userId)
+        .Select(g => new
+        {
+            g.Id,
+            g.Name,
+            g.CreatedAt,
+            g.UpdatedAt,
+            Creator = new { g.Creator.Id, g.Creator.DisplayName, g.Creator.Email },
+            MemberCount = g.Members.Count
+        })
+        .ToListAsync();
+
+    return Results.Ok(groups);
+}).RequireAuthorization();
+
+app.MapPost("/api/groups", async (CreateGroupRequest request, UserManager<User> userManager, AppDbContext db, HttpContext context) =>
+{
+    var userId = Guid.Parse(context.User.FindFirst("sub")?.Value ?? "");
+    var user = await userManager.FindByIdAsync(userId.ToString());
+
+    if (user == null) return Results.Unauthorized();
+
+    var group = new Group
+    {
+        Name = request.Name,
+        CreatorId = userId,
+        CreatedAt = DateTime.UtcNow
+    };
+
+    db.Groups.Add(group);
+
+    // Add creator as admin
+    var groupMember = new GroupMember
+    {
+        GroupId = group.Id,
+        UserId = userId,
+        Role = "Admin",
+        JoinedAt = DateTime.UtcNow
+    };
+    db.GroupMembers.Add(groupMember);
+
+    await db.SaveChangesAsync();
+    return Results.Created($"/api/groups/{group.Id}", new { group.Id, group.Name, group.CreatedAt });
+}).RequireAuthorization();
+
+// Session endpoints
+app.MapGet("/api/sessions", async (UserManager<User> userManager, HttpContext context, AppDbContext db) =>
+{
+    var userId = Guid.Parse(context.User.FindFirst("sub")?.Value ?? "");
+    var user = await userManager.FindByIdAsync(userId.ToString());
+
+    if (user == null) return Results.Unauthorized();
+
+    var sessions = await db.Sessions
+        .Include(s => s.Group)
+        .Include(s => s.Buyer)
+        .Where(s => s.Group.Members.Any(m => m.UserId == userId))
+        .Select(s => new
+        {
+            s.Id,
+            s.Name,
+            s.Status,
+            s.CreatedAt,
+            s.CompletedAt,
+            Group = new { s.Group.Id, s.Group.Name },
+            Buyer = new { s.Buyer.Id, s.Buyer.DisplayName },
+            ProductCount = s.Products.Count,
+            TotalAmount = s.Products.Sum(p => p.TotalPrice)
+        })
+        .ToListAsync();
+
+    return Results.Ok(sessions);
+}).RequireAuthorization();
+
+app.MapPost("/api/sessions", async (CreateSessionRequest request, UserManager<User> userManager, AppDbContext db, HttpContext context) =>
+{
+    var userId = Guid.Parse(context.User.FindFirst("sub")?.Value ?? "");
+    var user = await userManager.FindByIdAsync(userId.ToString());
+
+    if (user == null) return Results.Unauthorized();
+
+    // Verify user is member of the group
+    var isMember = await db.GroupMembers.AnyAsync(gm => gm.GroupId == request.GroupId && gm.UserId == userId);
+    if (!isMember) return Results.Forbid();
+
+    var session = new Session
+    {
+        GroupId = request.GroupId,
+        Name = request.Name,
+        BuyerId = userId,
+        Status = "Active",
+        CreatedAt = DateTime.UtcNow
+    };
+
+    db.Sessions.Add(session);
+    await db.SaveChangesAsync();
+    return Results.Created($"/api/sessions/{session.Id}", new { session.Id, session.Name, session.Status });
+}).RequireAuthorization();
+
+// Product endpoints
+app.MapPost("/api/products", async (CreateProductRequest request, AppDbContext db, HttpContext context) =>
+{
+    var userId = Guid.Parse(context.User.FindFirst("sub")?.Value ?? "");
+
+    var session = await db.Sessions.FindAsync(request.SessionId);
+    if (session == null) return Results.NotFound();
+
+    // Verify user is member of the group
+    var isMember = await db.GroupMembers.AnyAsync(gm => gm.GroupId == session.GroupId && gm.UserId == userId);
+    if (!isMember) return Results.Forbid();
+
+    var product = new Product
+    {
+        SessionId = request.SessionId,
+        Name = request.Name,
+        Price = request.Price,
+        Quantity = request.Quantity,
+        CreatedAt = DateTime.UtcNow
+    };
+
+    db.Products.Add(product);
+    await db.SaveChangesAsync();
+    return Results.Created($"/api/products/{product.Id}", new { product.Id, product.Name, product.Price, product.Quantity, product.TotalPrice });
+}).RequireAuthorization();
+
+app.MapPost("/api/products/{productId}/shares", async (Guid productId, List<CreateProductShareRequest> requests, AppDbContext db, HttpContext context) =>
+{
+    var userId = Guid.Parse(context.User.FindFirst("sub")?.Value ?? "");
+
+    var product = await db.Products
+        .Include(p => p.Session)
+        .ThenInclude(s => s.Group)
+        .FirstOrDefaultAsync(p => p.Id == productId);
+
+    if (product == null) return Results.NotFound();
+
+    // Verify user is member of the group
+    var isMember = await db.GroupMembers.AnyAsync(gm => gm.GroupId == product.Session.GroupId && gm.UserId == userId);
+    if (!isMember) return Results.Forbid();
+
+    // Clear existing shares for this product
+    var existingShares = await db.ProductShares.Where(ps => ps.ProductId == productId).ToListAsync();
+    db.ProductShares.RemoveRange(existingShares);
+
+    // Add new shares
+    foreach (var shareRequest in requests)
+    {
+        var share = new ProductShare
+        {
+            ProductId = productId,
+            UserId = shareRequest.UserId,
+            ShareAmount = shareRequest.Amount,
+            CreatedAt = DateTime.UtcNow
+        };
+        db.ProductShares.Add(share);
+    }
+
+    await db.SaveChangesAsync();
+    return Results.Ok();
+}).RequireAuthorization();
+
+// Debt calculation
+app.MapPost("/api/sessions/{sessionId}/calculate-debts", async (Guid sessionId, AppDbContext db, HttpContext context) =>
+{
+    var userId = Guid.Parse(context.User.FindFirst("sub")?.Value ?? "");
+
+    var session = await db.Sessions
+        .Include(s => s.Products)
+        .ThenInclude(p => p.Shares)
+        .Include(s => s.Debts)
+        .FirstOrDefaultAsync(s => s.Id == sessionId);
+
+    if (session == null) return Results.NotFound();
+
+    // Verify user is buyer or member of the group
+    var isMember = await db.GroupMembers.AnyAsync(gm => gm.GroupId == session.GroupId && gm.UserId == userId);
+    if (!isMember && session.BuyerId != userId) return Results.Forbid();
+
+    // Clear existing debts
+    db.Debts.RemoveRange(session.Debts);
+
+    // Calculate debts
+    var userOwedAmounts = new Dictionary<Guid, decimal>();
+
+    foreach (var product in session.Products)
+    {
+        foreach (var share in product.Shares)
+        {
+            if (share.UserId != session.BuyerId) // Buyer doesn't owe themselves
+            {
+                if (!userOwedAmounts.ContainsKey(share.UserId))
+                    userOwedAmounts[share.UserId] = 0;
+                userOwedAmounts[share.UserId] += share.ShareAmount;
+            }
+        }
+    }
+
+    // Create debt records
+    foreach (var (debtorId, amount) in userOwedAmounts)
+    {
+        if (amount > 0)
+        {
+            var debt = new Debt
+            {
+                SessionId = sessionId,
+                DebtorId = debtorId,
+                CreditorId = session.BuyerId,
+                Amount = amount,
+                IsPaid = false,
+                CreatedAt = DateTime.UtcNow
+            };
+            db.Debts.Add(debt);
+        }
+    }
+
+    await db.SaveChangesAsync();
+    return Results.Ok(new { Message = "Debts calculated successfully", TotalDebts = userOwedAmounts.Count });
+}).RequireAuthorization();
+
+// User debts
+app.MapGet("/api/users/{userId}/debts", async (Guid userId, AppDbContext db, HttpContext context) =>
+{
+    var currentUserId = Guid.Parse(context.User.FindFirst("sub")?.Value ?? "");
+
+    // Only allow users to view their own debts
+    if (userId != currentUserId) return Results.Forbid();
+
+    var debts = await db.Debts
+        .Include(d => d.Session)
+        .Include(d => d.Creditor)
+        .Where(d => d.DebtorId == userId || d.CreditorId == userId)
+        .Select(d => new
+        {
+            d.Id,
+            d.Amount,
+            d.IsPaid,
+            d.PaidAt,
+            d.CreatedAt,
+            Session = new { d.Session.Id, d.Session.Name },
+            IsOwed = d.CreditorId == userId,
+            OtherUser = d.DebtorId == userId
+                ? new { d.Creditor.Id, d.Creditor.DisplayName }
+                : new { d.Debtor.Id, d.Debtor.DisplayName }
+        })
+        .ToListAsync();
+
+    var totalOwed = debts.Where(d => d.IsOwed).Sum(d => d.Amount);
+    var totalOwe = debts.Where(d => !d.IsOwed).Sum(d => d.Amount);
+
+    return Results.Ok(new { debts, totalOwed, totalOwe });
+}).RequireAuthorization();
+
+// Mark debt as paid
+app.MapPut("/api/debts/{debtId}/mark-paid", async (Guid debtId, AppDbContext db, HttpContext context) =>
+{
+    var userId = Guid.Parse(context.User.FindFirst("sub")?.Value ?? "");
+
+    var debt = await db.Debts.FindAsync(debtId);
+    if (debt == null) return Results.NotFound();
+
+    // Only creditor can mark as paid
+    if (debt.CreditorId != userId) return Results.Forbid();
+
+    debt.IsPaid = true;
+    debt.PaidAt = DateTime.UtcNow;
+
+    await db.SaveChangesAsync();
+    return Results.Ok(new { Message = "Debt marked as paid" });
+}).RequireAuthorization();
+
+// Helper methods
+static string GenerateJwtToken(User user, IConfiguration configuration)
+{
+    var jwtSettings = configuration.GetSection("Jwt");
+    var secretKey = jwtSettings["Key"]!;
+    var issuer = jwtSettings["Issuer"]!;
+    var audience = jwtSettings["Audience"]!;
+    var expiryInMinutes = Convert.ToInt32(jwtSettings["ExpiryInMinutes"] ?? "60");
+
+    var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secretKey));
+    var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+
+    var token = new System.IdentityModel.Tokens.Jwt.JwtSecurityToken(
+        issuer: issuer,
+        audience: audience,
+        claims: new[]
+        {
+            new System.Security.Claims.Claim("sub", user.Id.ToString()),
+            new System.Security.Claims.Claim("email", user.Email!),
+            new System.Security.Claims.Claim("name", user.DisplayName ?? user.Email!)
+        },
+        expires: DateTime.UtcNow.AddMinutes(expiryInMinutes),
+        signingCredentials: credentials
+    );
+
+    return new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler().WriteToken(token);
+}
+
+app.Run();
+
+// DTOs
+public record RegisterRequest(string Email, string Password, string DisplayName);
+public record LoginRequest(string Email, string Password);
+public record CreateGroupRequest(string Name);
+public record CreateSessionRequest(Guid GroupId, string Name);
+public record CreateProductRequest(Guid SessionId, string Name, decimal Price, int Quantity);
+public record CreateProductShareRequest(Guid UserId, decimal Amount);
